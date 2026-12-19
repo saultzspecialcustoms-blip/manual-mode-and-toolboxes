@@ -1,0 +1,127 @@
+name: "SSC V36D R2 - Garage and Manual v0.6"
+"on":
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/SSC-V36D-prepatched.yml"
+      - "SSC_Workshop_V36D_Prepatched_Source.zip"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v2
+      - name: Verify baseline and construct exact R2 source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = 'SSC_Workshop_V36D_Prepatched_Source.zip'
+          if (!(Test-Path $archive)) { throw 'Missing prepatched V36D archive in repository root' }
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '77f8f00c5d58430a53ce309ef5002ec4a877269f716b63c3a42b33d61ae04d22') { throw 'Source checksum mismatch' }
+          Expand-Archive $archive -DestinationPath work
+          $src = 'work/NewVegasDrivables-main'
+          if (!(Select-String -Path "$src/drivables/ConfigMenu.cpp" -SimpleMatch 'SSC workshop: toolbox request %u')) { throw 'Garage menu bridge missing' }
+          if (!(Select-String -Path "$src/drivables/VehicleDelivery.cpp" -SimpleMatch 'SSC workshop: %08X bay %u')) { throw 'Garage spawn routing missing' }
+          if (!(Select-String -Path "$src/Drivables.cpp" -SimpleMatch 'SSC transmission: mode %u')) { throw 'Manual transmission missing' }
+          Write-Host "Verified baseline V36D source: $actual"
+          @'
+          from pathlib import Path
+          import hashlib
+          p = Path("work/NewVegasDrivables-main/drivables/VehicleDelivery.cpp")
+          raw = p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == "c5eee749f6d0ec6b3df93bf88e1bd623837c367d25fca3a4e8b84ebe7a72cb80", "Unexpected baseline VehicleDelivery.cpp"
+          block = b"""// SSC V36D LINK RECOVERY R2: narrow SDK compatibility definitions.
+          // The standalone Drivables project does not compile GameData.cpp or GameObjects.cpp.
+          // Use the loaded-mod table and live parent cells; no extra JIP units or runtime addresses.
+          ModInfo* __fastcall DataHandler::LookupModByName(const char* modName) const
+          {
+              if (!modName || !*modName) return nullptr;
+              const UInt32 count = (std::min)(modList.loadedModCount, 0xFFu);
+              for (UInt32 i = 0; i < count; ++i) {
+                  auto* mod = modList.loadedMods[i];
+                  if (mod && mod->modIndex != 0xFF && !_stricmp(mod->name, modName)) return mod;
+              }
+              return nullptr;
+          }
+
+          bool __fastcall TESObjectREFR::GetInSameCellOrWorld(TESObjectREFR* target) const
+          {
+              if (!target || !parentCell || !target->parentCell) return false;
+              const auto* a = parentCell;
+              const auto* b = target->parentCell;
+              return a == b || (!a->IsInterior() && !b->IsInterior() &&
+                  a->worldSpace && a->worldSpace == b->worldSpace);
+          }
+
+          """
+          anchor = b"#include <cstdlib>\n\n"
+          assert raw.count(anchor) == 1, "Missing unique R2 patch anchor"
+          updated = raw.replace(anchor, anchor + block, 1)
+          assert hashlib.sha256(updated).hexdigest() == "798e3edc266fcae36b2fe05f03cb0358cf69b98ea07e5bcad8e439e283d58ba1", "R2 source hash mismatch"
+          p.write_bytes(updated)
+          print("SSC LINK RECOVERY R2 PREFLIGHT PASSED")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'R2 source patch verification failed' }
+          @("commit=$env:GITHUB_SHA", "archive_sha256=$actual", "delivery_sha256=$((Get-FileHash "$src/drivables/VehicleDelivery.cpp" -Algorithm SHA256).Hash.ToLowerInvariant())") | Set-Content build-provenance.txt
+      - name: Obtain official legacy DirectX libraries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nuget install Microsoft.DXSDK.D3DX -Version 9.29.952.8 -OutputDirectory deps -Source https://api.nuget.org/v3/index.json -NonInteractive
+          if ($LASTEXITCODE) { throw 'NuGet failed' }
+          $pkg = 'deps/Microsoft.DXSDK.D3DX.9.29.952.8'
+          $header = Get-ChildItem $pkg -Recurse -File -Filter d3dx9.h | Select-Object -First 1
+          $lib = Get-ChildItem $pkg -Recurse -File -Filter d3dx9.lib | Where-Object { $_.FullName -match '[\\/]x86[\\/]' -and $_.FullName -notmatch '[\\/]debug[\\/]' } | Select-Object -First 1
+          if (!$header -or !$lib) { throw 'Required D3DX header or x86 library missing' }
+          $dst = 'work/NewVegasDrivables-main/lib/d3dx9'
+          New-Item -ItemType Directory -Force "$dst/include", "$dst/lib" | Out-Null
+          Copy-Item "$($header.Directory.FullName)/*" "$dst/include" -Recurse -Force
+          Copy-Item $lib.FullName "$dst/lib/d3dx9.lib"
+      - name: Build Release Win32 DLL without upstream deployment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = (Resolve-Path work/NewVegasDrivables-main).Path
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build-output'
+          & msbuild "$src/DrivablesNVSE.vcxproj" /t:Rebuild /m /p:Configuration=Release /p:Platform=Win32 /p:DrivablesMode=production /p:PostBuildEventUseInBuild=false "/p:OutDir=$out/" /fl "/flp:logfile=$env:GITHUB_WORKSPACE/build-log.txt;verbosity=normal"
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+          $dll = Join-Path $out 'NewVegasDrivables.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
+          $b = [System.IO.File]::ReadAllBytes($dll)
+          $pe = [BitConverter]::ToInt32($b, 60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x14c -or ([BitConverter]::ToUInt16($b,$pe+22) -band 0x2000) -eq 0) { throw 'Not an x86 PE DLL' }
+          # A successful compile is insufficient if the old source was used.
+          $ascii = [System.Text.Encoding]::ASCII.GetString($b)
+          foreach ($marker in @('SSC transmission: mode %u','SSC workshop: toolbox request %u','SSC workshop: %08X bay %u','SSC Ivanpah Raceway.esm')) {
+            if (!$ascii.Contains($marker)) { throw "Compiled DLL missing required SSC marker: $marker" }
+            Write-Host "Verified compiled marker: $marker"
+          }
+          New-Item -ItemType Directory -Force stage/NVSE/Plugins | Out-Null
+          Copy-Item $dll stage/NVSE/Plugins/
+          New-Item -ItemType Directory -Force stage/docs | Out-Null
+          Copy-Item build-provenance.txt stage/docs/
+          Copy-Item "$src/LICENSE" stage/docs/SSC-GPL-3.0.txt
+          Copy-Item "$src/README.md" stage/docs/SSC-source-notes.txt
+          @'
+          Experimental SSC V36D workshop + recovered v0.4 manual source build (v0.6 integration). Requires matching original Drivables, its dependencies and MRRP V36D for garage features. Load below original Drivables and replace old manual DLL overlay. No ESP or INIs included. Slash or Numpad Divide cycles modes, Numpad +/- shift, Right Ctrl clutch, Numpad 0 neutral. In-game testing required.
+          '@ | Set-Content stage/docs/SSC-install.txt
+          Compress-Archive -Path stage/* -DestinationPath SSC_V36D_LINK_RECOVERY_R2_Garage_MO2.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSC-V36D-LINK-RECOVERY-R2-Garage-MO2
+          path: SSC_V36D_LINK_RECOVERY_R2_Garage_MO2.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: |
+            build-log.txt
+            build-provenance.txt
+          if-no-files-found: ignore
