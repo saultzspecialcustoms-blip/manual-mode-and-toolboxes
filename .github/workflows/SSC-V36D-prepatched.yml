@@ -1,4 +1,4 @@
-name: "SSC V36D R2 - Garage and Manual v0.6"
+name: "SSC V36D R3 - Garage and Manual v0.6"
 "on":
   workflow_dispatch:
   push:
@@ -64,8 +64,16 @@ jobs:
           assert raw.count(anchor) == 1, "Missing unique R2 patch anchor"
           updated = raw.replace(anchor, anchor + block, 1)
           assert hashlib.sha256(updated).hexdigest() == "798e3edc266fcae36b2fe05f03cb0358cf69b98ea07e5bcad8e439e283d58ba1", "R2 source hash mismatch"
+          # R3: MSVC distinguishes NVSE UInt32 from unsigned int.
+          lines = updated.splitlines(keepends=True)
+          for line_no in (33, 299):
+              old = b"(std::min)("
+              assert old in lines[line_no-1] and b"loadedModCount, 0xFFu" in lines[line_no-1], "Unexpected R3 correction location"
+              lines[line_no-1] = lines[line_no-1].replace(old, b"(std::min<UInt32>)(", 1)
+          updated = b"".join(lines)
+          assert hashlib.sha256(updated).hexdigest() == "cff9d15c7297a39bde05cd401dc1ac6d3a974490ea451ea9f6695a19a902955e", "R3 corrected source hash mismatch"
           p.write_bytes(updated)
-          print("SSC LINK RECOVERY R2 PREFLIGHT PASSED")
+          print("SSC LINK RECOVERY R3 PREFLIGHT PASSED")
           '@ | python -
           if ($LASTEXITCODE) { throw 'R2 source patch verification failed' }
           @("commit=$env:GITHUB_SHA", "archive_sha256=$actual", "delivery_sha256=$((Get-FileHash "$src/drivables/VehicleDelivery.cpp" -Algorithm SHA256).Hash.ToLowerInvariant())") | Set-Content build-provenance.txt
@@ -111,11 +119,11 @@ jobs:
           @'
           Experimental SSC V36D workshop + recovered v0.4 manual source build (v0.6 integration). Requires matching original Drivables, its dependencies and MRRP V36D for garage features. Load below original Drivables and replace old manual DLL overlay. No ESP or INIs included. Slash or Numpad Divide cycles modes, Numpad +/- shift, Right Ctrl clutch, Numpad 0 neutral. In-game testing required.
           '@ | Set-Content stage/docs/SSC-install.txt
-          Compress-Archive -Path stage/* -DestinationPath SSC_V36D_LINK_RECOVERY_R2_Garage_MO2.zip
+          Compress-Archive -Path stage/* -DestinationPath SSC_V36D_LINK_RECOVERY_R3_Garage_MO2.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: SSC-V36D-LINK-RECOVERY-R2-Garage-MO2
-          path: SSC_V36D_LINK_RECOVERY_R2_Garage_MO2.zip
+          name: SSC-V36D-LINK-RECOVERY-R3-Garage-MO2
+          path: SSC_V36D_LINK_RECOVERY_R3_Garage_MO2.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
