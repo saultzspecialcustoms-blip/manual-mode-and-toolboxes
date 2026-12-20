@@ -1,0 +1,231 @@
+name: "SSC Drivables 1.1.0 - Toolbox and Manual Port"
+"on":
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/SSC-Drivables-110.yml"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v2
+      - name: Verify baseline and construct exact R2 source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = 'SSC_Workshop_V36D_Prepatched_Source.zip'
+          if (!(Test-Path $archive)) { throw 'Missing prepatched V36D archive in repository root' }
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '77f8f00c5d58430a53ce309ef5002ec4a877269f716b63c3a42b33d61ae04d22') { throw 'Source checksum mismatch' }
+          Expand-Archive $archive -DestinationPath work
+          $src = 'work/NewVegasDrivables-main'
+          if (!(Select-String -Path "$src/drivables/ConfigMenu.cpp" -SimpleMatch 'SSC workshop: toolbox request %u')) { throw 'Garage menu bridge missing' }
+          if (!(Select-String -Path "$src/drivables/VehicleDelivery.cpp" -SimpleMatch 'SSC workshop: %08X bay %u')) { throw 'Garage spawn routing missing' }
+          if (!(Select-String -Path "$src/Drivables.cpp" -SimpleMatch 'SSC transmission: mode %u')) { throw 'Manual transmission missing' }
+          Write-Host "Verified baseline V36D source: $actual"
+          @'
+          from pathlib import Path
+          import hashlib
+          p = Path("work/NewVegasDrivables-main/drivables/VehicleDelivery.cpp")
+          raw = p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == "c5eee749f6d0ec6b3df93bf88e1bd623837c367d25fca3a4e8b84ebe7a72cb80", "Unexpected baseline VehicleDelivery.cpp"
+          block = b"""// SSC V36D LINK RECOVERY R2: narrow SDK compatibility definitions.
+          // The standalone Drivables project does not compile GameData.cpp or GameObjects.cpp.
+          // Use the loaded-mod table and live parent cells; no extra JIP units or runtime addresses.
+          ModInfo* __fastcall DataHandler::LookupModByName(const char* modName) const
+          {
+              if (!modName || !*modName) return nullptr;
+              const UInt32 count = (std::min)(modList.loadedModCount, 0xFFu);
+              for (UInt32 i = 0; i < count; ++i) {
+                  auto* mod = modList.loadedMods[i];
+                  if (mod && mod->modIndex != 0xFF && !_stricmp(mod->name, modName)) return mod;
+              }
+              return nullptr;
+          }
+
+          bool __fastcall TESObjectREFR::GetInSameCellOrWorld(TESObjectREFR* target) const
+          {
+              if (!target || !parentCell || !target->parentCell) return false;
+              const auto* a = parentCell;
+              const auto* b = target->parentCell;
+              return a == b || (!a->IsInterior() && !b->IsInterior() &&
+                  a->worldSpace && a->worldSpace == b->worldSpace);
+          }
+
+          """
+          anchor = b"#include <cstdlib>\n\n"
+          assert raw.count(anchor) == 1, "Missing unique R2 patch anchor"
+          updated = raw.replace(anchor, anchor + block, 1)
+          assert hashlib.sha256(updated).hexdigest() == "798e3edc266fcae36b2fe05f03cb0358cf69b98ea07e5bcad8e439e283d58ba1", "R2 source hash mismatch"
+          # R3: MSVC distinguishes NVSE UInt32 from unsigned int.
+          lines = updated.splitlines(keepends=True)
+          for line_no in (33, 299):
+              old = b"(std::min)("
+              assert old in lines[line_no-1] and b"loadedModCount, 0xFFu" in lines[line_no-1], "Unexpected R3 correction location"
+              lines[line_no-1] = lines[line_no-1].replace(old, b"(std::min<UInt32>)(", 1)
+          updated = b"".join(lines)
+          assert hashlib.sha256(updated).hexdigest() == "cff9d15c7297a39bde05cd401dc1ac6d3a974490ea451ea9f6695a19a902955e", "R3 corrected source hash mismatch"
+          p.write_bytes(updated)
+          print("SSC LINK RECOVERY R3 PREFLIGHT PASSED")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'R2 source patch verification failed' }
+          @("commit=$env:GITHUB_SHA", "archive_sha256=$actual", "delivery_sha256=$((Get-FileHash "$src/drivables/VehicleDelivery.cpp" -Algorithm SHA256).Hash.ToLowerInvariant())") | Set-Content build-provenance.txt
+      - name: Apply and verify exact R4 authored-surface source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import base64, zlib, hashlib, sys, subprocess
+          from pathlib import Path
+          patch = zlib.decompress(base64.b64decode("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"))
+          assert hashlib.sha256(patch).hexdigest() == "d22556888308a47edacf16da8b0e3fb7bc338171b11f76aa9da2d927bbe90f0b"
+          Path("apply-ssc-r4.py").write_bytes(patch)
+          src = Path("work/NewVegasDrivables-main")
+          subprocess.run([sys.executable, "apply-ssc-r4.py", str(src)], check=True)
+          expected = {
+              "Drivables.cpp": "71295bd17eab7f6b730fdcbde601c349a0026ad9702e33aaa42e35a6b700e6f8",
+              "drivables/RideApi.h": "86d241d2356dd80d3126d685c340831bcece21dac068116fb355924c62650577",
+              "drivables/SSCWorkshopPolicy.h": "5430534b62559589ab3c1652b045ee3e39e96055fb56b81587ec73fe9921fdf9",
+              "drivables/VehicleDelivery.cpp": "7457f5e52cb77d67a326b5f70605d4a447757447b84b8136b090de69afa49d75",
+              "drivables/OneBody.cpp": "f1fcdd10abafeb29bfcc2a4f9ad3020b1fb60aa67c48164f1b57aeb6874ebae1",
+              "drivables/ConfigMenu.cpp": "9f0c5866dd44b72be64e1b2d53062fde8a49988bbae268d40fd4e72fc819d129",
+              "drivables/OneBody.h": "0bfe4ca0bfd9fa73c7a036cd0011bf1f02284446e6ef7b0a6d949d81335a5837",
+          }
+          with Path("build-provenance.txt").open("a", encoding="utf-8") as f:
+              for name, digest in expected.items():
+                  actual = hashlib.sha256((src/name).read_bytes()).hexdigest()
+                  assert actual == digest, name
+                  print("R4 exact source verified:", name, actual)
+                  f.write("R4 " + name + " " + actual + "\n")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'R4 patch verification failed' }
+      - name: Checkout exact upstream Drivables 1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: Into-The-Rough/NewVegasDrivables
+          ref: 01e47ddcd13c4e43b70477202a15d0db825db881
+          fetch-depth: 0
+          path: upstream
+          persist-credentials: false
+      - name: Three-way port of verified SSC R4 source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import subprocess, pathlib, tempfile, sys, hashlib
+          root = pathlib.Path.cwd()
+          upstream = root / "upstream"
+          r4 = root / "work/NewVegasDrivables-main"
+          base = "6f5d1c47793a47ccef2b5b55328ecd777d77c07d"
+          target = "01e47ddcd13c4e43b70477202a15d0db825db881"
+          paths = [
+              "Drivables.cpp", "drivables/ConfigMenu.cpp", "drivables/ConfigMenu.h",
+              "drivables/OneBody.cpp", "drivables/OneBody.h", "drivables/RideApi.h",
+              "drivables/VehicleDelivery.cpp", "drivables/VehicleDelivery.h",
+              "dynamics/DynamicsCore.h",
+          ]
+          added = ["drivables/SSCManualControls.h", "drivables/SSCWorkshopPolicy.h"]
+          def git(*args):
+              return subprocess.check_output(["git", "-C", str(upstream), *args])
+          assert git("rev-parse", "HEAD").decode().strip() == target
+          diagnostics = root / "port-diagnostics"
+          diagnostics.mkdir(exist_ok=True)
+          conflicts = []
+          with tempfile.TemporaryDirectory() as t:
+              temp = pathlib.Path(t)
+              for name in paths:
+                  b = git("show", base + ":" + name)
+                  n = git("show", target + ":" + name)
+                  s = (r4/name).read_bytes()
+                  for filename, content in [("current", n), ("base", b), ("ssc", s)]:
+                      (temp/filename).write_bytes(content)
+                  p = subprocess.run(["git", "merge-file", "-p", "--diff3",
+                                      "-L", "upstream-1.1.0", "-L", "upstream-1.0.4",
+                                      "-L", "SSC-R4", str(temp/"current"), str(temp/"base"),
+                                      str(temp/"ssc")], capture_output=True)
+                  if p.returncode or b"<<<<<<< upstream-1.1.0" in p.stdout:
+                      conflicts.append(name)
+                      (diagnostics/(name.replace("/", "__")+".merge.txt")).write_bytes(p.stdout + b"\n" + p.stderr)
+                      print("CONFLICT:", name, p.returncode)
+                  else:
+                      (upstream/name).write_bytes(p.stdout)
+                      print("MERGED:", name, hashlib.sha256(p.stdout).hexdigest())
+          for name in added:
+              assert not (upstream/name).exists(), name
+              (upstream/name).write_bytes((r4/name).read_bytes())
+          with (root/"build-provenance.txt").open("a", encoding="utf-8") as f:
+              f.write("\nupstream_base="+base+"\nupstream_target="+target+"\n")
+              f.write("conflicts="+", ".join(conflicts)+"\n")
+          if conflicts:
+              print("Unresolved source conflicts; build deliberately stopped:", conflicts)
+              sys.exit(1)
+          subprocess.run(["git", "-C", str(upstream), "add", "-N", "--", *added], check=True)
+          (root/"ssc-1.1.0-source.patch").write_bytes(git("diff", "--binary", "HEAD", "--", *paths, *added))
+          print("SSC three-way source merge clean")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'SSC 1.1.0 port requires manual conflict resolution' }
+      - name: Obtain official legacy DirectX libraries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nuget install Microsoft.DXSDK.D3DX -Version 9.29.952.8 -OutputDirectory deps -Source https://api.nuget.org/v3/index.json -NonInteractive
+          if ($LASTEXITCODE) { throw 'NuGet failed' }
+          $pkg = 'deps/Microsoft.DXSDK.D3DX.9.29.952.8'
+          $header = Get-ChildItem $pkg -Recurse -File -Filter d3dx9.h | Select-Object -First 1
+          $lib = Get-ChildItem $pkg -Recurse -File -Filter d3dx9.lib | Where-Object { $_.FullName -match '[\\/]x86[\\/]' -and $_.FullName -notmatch '[\\/]debug[\\/]' } | Select-Object -First 1
+          if (!$header -or !$lib) { throw 'Required D3DX header or x86 library missing' }
+          $dst = 'upstream/lib/d3dx9'
+          New-Item -ItemType Directory -Force "$dst/include", "$dst/lib" | Out-Null
+          Copy-Item "$($header.Directory.FullName)/*" "$dst/include" -Recurse -Force
+          Copy-Item $lib.FullName "$dst/lib/d3dx9.lib"
+      - name: Build Release Win32 DLL without upstream deployment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = (Resolve-Path upstream).Path
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build-output'
+          & msbuild "$src/DrivablesNVSE.vcxproj" /t:Rebuild /m /p:Configuration=Release /p:Platform=Win32 /p:DrivablesMode=production /p:PostBuildEventUseInBuild=false "/p:OutDir=$out/" /fl "/flp:logfile=$env:GITHUB_WORKSPACE/build-log.txt;verbosity=normal"
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+          $dll = Join-Path $out 'NewVegasDrivables.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
+          $b = [System.IO.File]::ReadAllBytes($dll)
+          $pe = [BitConverter]::ToInt32($b, 60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x14c -or ([BitConverter]::ToUInt16($b,$pe+22) -band 0x2000) -eq 0) { throw 'Not an x86 PE DLL' }
+          # A successful compile is insufficient if the old source was used.
+          $ascii = [System.Text.Encoding]::ASCII.GetString($b)
+          foreach ($marker in @('SSC transmission: mode %u','SSC workshop: toolbox request %u','SSC workshop: %08X bay %u','SSC Ivanpah Raceway.esm','SSC workshop R4: marker %06X authorized surface %06X','SSC workshop R4: parked %08X at')) {
+            if (!$ascii.Contains($marker)) { throw "Compiled DLL missing required SSC marker: $marker" }
+            Write-Host "Verified compiled marker: $marker"
+          }
+          New-Item -ItemType Directory -Force stage/NVSE/Plugins | Out-Null
+          Copy-Item $dll stage/NVSE/Plugins/
+          New-Item -ItemType Directory -Force stage/docs | Out-Null
+          Copy-Item build-provenance.txt stage/docs/
+          Copy-Item ssc-1.1.0-source.patch stage/docs/
+          Copy-Item "$src/LICENSE" stage/docs/SSC-GPL-3.0.txt
+          Copy-Item "$src/README.md" stage/docs/SSC-source-notes.txt
+          @'
+          Experimental SSC R4 workshop and manual transmission port to official Drivables 1.1.0 commit 01e47ddcd13c4e43b70477202a15d0db825db881. Requires original Drivables 1.1.0, its dependencies and MRRP with R4 workshop surfaces. Uses five exact authored surface references; cars prefer lift, bikes prefer center, overflow and heavy vehicles use three paved spots. New SSC spawns never fall back to terrain. Owned retrieval remains in normal Garage. In-game placement is not yet verified. Load below original Drivables and replace old manual DLL overlay. No ESP or INIs included. Slash or Numpad Divide cycles modes, Numpad +/- shift, Right Ctrl clutch, Numpad 0 neutral. In-game testing required.
+          '@ | Set-Content stage/docs/SSC-install.txt
+          Compress-Archive -Path stage/* -DestinationPath SSC_Drivables_110_Toolboxes_Manual_TEST_MO2.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSC-Drivables-110-Toolboxes-Manual-TEST-MO2
+          path: SSC_Drivables_110_Toolboxes_Manual_TEST_MO2.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: |
+            build-log.txt
+            build-provenance.txt
+            port-diagnostics/
+            ssc-1.1.0-source.patch
+          if-no-files-found: ignore
