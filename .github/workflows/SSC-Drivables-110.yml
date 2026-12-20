@@ -134,6 +134,48 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git", "-C", str(upstream), *args])
           assert git("rev-parse", "HEAD").decode().strip() == target
+          import re
+          def resolve_known(name, raw):
+              s = raw.decode("utf-8")
+              pattern = re.compile(r"^<<<<<<< upstream-1\.1\.0\r?\n(.*?)^\|\|\|\|\|\|\| upstream-1\.0\.4\r?\n(.*?)^=======\r?\n(.*?)^>>>>>>> SSC-R4\r?\n", re.M|re.S)
+              blocks = list(pattern.finditer(s))
+              expected = {"Drivables.cpp":6,"drivables/ConfigMenu.cpp":2,"drivables/RideApi.h":1}
+              if name not in expected or len(blocks) != expected[name]: return None
+              def replace(m):
+                  a,b,c = [v.replace("\r\n","\n") for v in m.groups()]
+                  i = blocks.index(m) if False else next(j for j,x in enumerate(blocks) if x.start()==m.start())
+                  if name=="Drivables.cpp":
+                      if i==0:
+                          assert "static UInt32 CreateVehicle" in a and "SpawnVehicleImpl" in c
+                          return a.replace("float right)", "float right, const NiVector3* exact = nullptr, float exactHeading = 0, float floor = 0)")
+                      if i==1:
+                          assert "if (command)" in a and "0x4698A0" in a and "exact ? *exact" in c
+                          a=a.replace("destination = at->position","destination = exact ? *exact : at->position").replace("heading = at->rotation.z","heading = exact ? exactHeading : at->rotation.z")
+                          # use the new exact-position engine creation path, with no nearby-ground fallback
+                          a=a.replace("if (command) {","if (command || exact) {",1).replace("if (ahead != 0 || right != 0) {","if (exact) {\n                if (!at->parentCell || at->parentCell != cell) return 0;\n            } else if (ahead != 0 || right != 0) {",1)
+                          return a
+                      if i==2:
+                          assert "if (!command)" in a
+                          return a.replace("if (!command)","if (!command && !exact)")
+                      if i==3:
+                          assert "QueueWorkshopPose" in c and "pitch, roll" in a
+                          return c.replace("OneBody::Relocate(veh, veh->position, heading);","OneBody::Relocate(veh, veh->position, heading, pitch, roll);")
+                      if i==4:
+                          assert "SpawnVehicleBeside" in a and "SpawnWorkshopVehicle" in c
+                          return a + "\n    UInt32 SpawnWorkshopVehicle(UInt32 baseFormID, TESObjectREFR* at, const NiVector3& position, float heading, float floor) {\n        return CreateVehicle(baseFormID,at,false,0,0,&position,heading,floor);\n    }\n"
+                      assert "HorseExitAnchor::Cancel()" in a and "ResetSSCMenu" in c
+                      return a+c
+                  if name=="drivables/ConfigMenu.cpp":
+                      if i==0:
+                          assert "s_horseRenameStandalone" in a and "s_sscWorkshop = sscRequest" in c
+                          return a.replace("s_horseTargetRefID = HorseOwnership::CurrentRiddenHorseRefID();",c[c.index("if (sscRequest && racing)"):].strip())
+                      assert "GarageManage::Deliver" in a and "VehicleDelivery::DeliverSSC" in c
+                      return c.replace("GarageAccess::Deliver(s_pendingSpawnFormID, s_pendingSpawnRefID, &failure)","GarageManage::Deliver(s_pendingSpawnFormID, s_pendingSpawnRefID, s_pendingDeliveryFee, &failure)")
+                  assert "SpawnVehicleBeside" in a and "SpawnWorkshopVehicle" in c
+                  return a+c
+              result=pattern.sub(replace,s)
+              assert "<<<<<<<" not in result and ">>>>>>> SSC-R4" not in result
+              return result.encode("utf-8")
           diagnostics = root / "port-diagnostics"
           diagnostics.mkdir(exist_ok=True)
           conflicts = []
@@ -150,9 +192,14 @@ jobs:
                                       "-L", "SSC-R4", str(temp/"current"), str(temp/"base"),
                                       str(temp/"ssc")], capture_output=True)
                   if p.returncode or b"<<<<<<< upstream-1.1.0" in p.stdout:
-                      conflicts.append(name)
                       (diagnostics/(name.replace("/", "__")+".merge.txt")).write_bytes(p.stdout + b"\n" + p.stderr)
-                      print("CONFLICT:", name, p.returncode)
+                      resolved = resolve_known(name,p.stdout)
+                      if resolved is None:
+                          conflicts.append(name)
+                          print("CONFLICT:", name, p.returncode)
+                      else:
+                          (upstream/name).write_bytes(resolved)
+                          print("RESOLVED REVIEWED CONFLICTS:",name)
                   else:
                       (upstream/name).write_bytes(p.stdout)
                       print("MERGED:", name, hashlib.sha256(p.stdout).hexdigest())
@@ -165,6 +212,31 @@ jobs:
           if conflicts:
               print("Unresolved source conflicts; build deliberately stopped:", conflicts)
               sys.exit(1)
+          # Preserve the selected gear while physically opening the clutch.
+          # Right Ctrl uses both the game's scan-code snapshot and a foreground-only physical fallback.
+          p=upstream/"Drivables.cpp"
+          s=p.read_text(encoding="utf-8")
+          def once(s,old,new):
+              assert s.count(old)==1, "Missing or ambiguous patch anchor: "+old[:100]
+              return s.replace(old,new,1)
+          s=once(s,'#include "drivables/SSCManualControls.h"','#include "drivables/SSCManualControls.h"\n#include <Windows.h>')
+          s=once(s,'SSCManual::Keys keys{(KeyHeld(0x35) || KeyHeld(0xB5)), KeyHeld(0x4E), KeyHeld(0x4A), KeyHeld(0x52), KeyHeld(0x9D)};',
+              'DWORD foregroundPID = 0;\n            GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPID);\n            const bool pedal = allowed && (KeyHeld(0x9D) || (foregroundPID == GetCurrentProcessId() && (GetAsyncKeyState(VK_RCONTROL) & 0x8000)));\n            SSCManual::Keys keys{(KeyHeld(0x35) || KeyHeld(0xB5)), KeyHeld(0x4E), KeyHeld(0x4A), KeyHeld(0x52), pedal};')
+          s=once(s,'input.sscClutchPressed = cmd.mode == SSCManual::Clutch && cmd.clutch;',
+              'input.sscClutchPressed = cmd.mode == SSCManual::Clutch && cmd.clutch;\n            static bool sscLastPedal = false;\n            if (input.sscClutchPressed != sscLastPedal) {\n                Log("SSC clutch pedal: %s gear %u", input.sscClutchPressed ? "OPEN" : "CLOSED", s_dynamics.gear);\n                sscLastPedal = input.sscClutchPressed;\n            }')
+          s=once(s,'input.neutral = input.neutral || cmd.neutral || !allowed;', 'input.neutral = input.neutral || cmd.neutral || input.sscClutchPressed || !allowed;')
+          p.write_text(s,encoding="utf-8")
+          p=upstream/"dynamics/DynamicsCore.h"
+          s=p.read_text(encoding="utf-8")
+          s=once(s,'float clutchTorque = Clamp(clutchDemand, -clutchLimit, clutchLimit);',
+              'float clutchTorque = Clamp(clutchDemand, -clutchLimit, clutchLimit);\n        if (input.sscMode == 2 && (input.sscClutchPressed || input.neutral)) clutchTorque = 0.0f;')
+          p.write_text(s,encoding="utf-8")
+          print("SSC clutch: physical pedal, neutral power path, hard zero torque; sequential unchanged")
+          # Existing upstream owned-delivery prompts must not intercept the SSC spawn-only menu.
+          p=upstream/"drivables/ConfigMenu.cpp"
+          s=p.read_text(encoding="utf-8")
+          s=once(s,'if (s_pendingSpawnRefID && !VehicleGarage::Parked(s_pendingSpawnRefID)', 'if (!s_sscWorkshop && s_pendingSpawnRefID && !VehicleGarage::Parked(s_pendingSpawnRefID)')
+          p.write_text(s,encoding="utf-8")
           subprocess.run(["git", "-C", str(upstream), "add", "-N", "--", *added], check=True)
           (root/"ssc-1.1.0-source.patch").write_bytes(git("diff", "--binary", "HEAD", "--", *paths, *added))
           print("SSC three-way source merge clean")
@@ -199,7 +271,7 @@ jobs:
           if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x14c -or ([BitConverter]::ToUInt16($b,$pe+22) -band 0x2000) -eq 0) { throw 'Not an x86 PE DLL' }
           # A successful compile is insufficient if the old source was used.
           $ascii = [System.Text.Encoding]::ASCII.GetString($b)
-          foreach ($marker in @('SSC transmission: mode %u','SSC workshop: toolbox request %u','SSC workshop: %08X bay %u','SSC Ivanpah Raceway.esm','SSC workshop R4: marker %06X authorized surface %06X','SSC workshop R4: parked %08X at')) {
+          foreach ($marker in @('SSC transmission: mode %u','SSC workshop: toolbox request %u','SSC workshop: %08X bay %u','SSC Ivanpah Raceway.esm','SSC workshop R4: marker %06X authorized surface %06X','SSC workshop R4: parked %08X at','SSC clutch pedal: %s gear %u')) {
             if (!$ascii.Contains($marker)) { throw "Compiled DLL missing required SSC marker: $marker" }
             Write-Host "Verified compiled marker: $marker"
           }
